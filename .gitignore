@@ -1,0 +1,9 @@
+# proprietary / large / device-identifying
+stock/
+*.upt
+*.squashfs
+measurements/results/*
+!measurements/results/.gitkeep
+# build
+build/
+*.o

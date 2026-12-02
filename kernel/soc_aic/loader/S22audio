@@ -1,0 +1,74 @@
+#!/bin/sh
+# S22audio -- BaseOS. Loads the audio driver and the sound card, which the stock boot loads in
+# S11module_driver_default; here they wait until /usr/data is mounted (S21), so that a driver under
+# test can be tried from there.
+#
+# To try one: put soc_aic.ko and soc_aic.md5 (its md5sum, the 32 digits) in /usr/data/audio-trial/ and
+# reboot. The sound card module can be tried the same way, as sound_card.ko and sound_card.md5
+# (kernel/sound_card). **A trial is tried once**: it is renamed to <name>.tried.ko before it is loaded,
+# so if it stops the device, holding the power button and starting again gives the module in the
+# image. With nothing there, this loads what is in the image. What happened is in
+# /usr/data/audio-trial/boot.log.
+#
+# If this script is wrong the device still starts, without sound, and ADB with it. If a stock module
+# or this script hangs, the way back is the recovery (Volume Up + Power).
+
+MODDIR=${MODDIR:-/module_driver}
+TRIAL=${TRIAL:-/usr/data/audio-trial}
+# as in /module_driver/soc_aic.sh
+PARAMS="aic_if_send_invalid_data=1 aic_if_send_invalid_data_everytime=0 aic_send_invalid_data_time_ms=120 aic_select_clk=2"
+
+note() {
+    echo "S22audio: $*"
+    [ -d "$TRIAL" ] && [ -w "$TRIAL" ] && echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$TRIAL/boot.log" && sync
+}
+
+[ "$1" = start ] || exit 0
+cd "$MODDIR" || exit 1
+
+# take_trial <name>: TAKEN is the file to load if <name>.ko waits to be tried and is the one meant,
+# else empty. It is marked as tried first, whatever comes of it.
+take_trial() {
+    TAKEN=
+    [ -f "$TRIAL/$1.ko" ] || return 0
+    # first out of the way, and on the flash, before anything else is done with it
+    if mv "$TRIAL/$1.ko" "$TRIAL/$1.tried.ko" && sync; then
+        want=$(cat "$TRIAL/$1.md5" 2>/dev/null)
+        got=$(md5sum "$TRIAL/$1.tried.ko" | cut -c1-32)
+        if [ -n "$want" ] && [ "$want" = "$got" ]; then
+            TAKEN=$TRIAL/$1.tried.ko
+        else
+            note "trial $1 not loaded: md5 is $got, expected '$want'"
+        fi
+    else
+        note "trial $1 not loaded: could not mark it as tried"
+    fi
+}
+
+take_trial soc_aic
+if [ -n "$TAKEN" ]; then
+    note "trying $got"
+    if insmod "$TAKEN" $PARAMS; then
+        note "trial loaded"
+    else
+        note "the kernel refused it; loading the stock module"
+        sh soc_aic.sh
+    fi
+else
+    sh soc_aic.sh
+fi
+
+take_trial sound_card
+if [ -n "$TAKEN" ]; then
+    note "trying sound card $got"
+    if insmod "$TAKEN"; then
+        note "trial sound card loaded"
+    else
+        note "the kernel refused it; loading the stock sound card"
+        sh x1600_hiby_r3proii_sound_card.sh
+    fi
+else
+    sh x1600_hiby_r3proii_sound_card.sh
+fi
+note "sound card loaded"
+exit 0

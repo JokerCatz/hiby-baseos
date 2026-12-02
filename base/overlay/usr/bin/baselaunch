@@ -1,0 +1,660 @@
+#!/bin/sh
+# baselaunch - pick and run a frontend, survive its mistakes, never strand the device.
+#
+# Installed as the target of /usr/bin/hiby_player.sh, which the stock S92_03_start_music_player runs.
+# See docs/FRONTEND_CONTRACT.md. Busybox ash: no bashisms.
+#
+# Three rules this script exists to enforce:
+#   1. ADB comes up before anything else and is never stopped. If everything below fails, the device is
+#      still reachable over USB and recoverable without opening it.
+#   2. The stock player stays as the last resort. An unbootable UI must never mean an unusable player.
+#   3. Never reboot on a frontend exiting. The stock hiby_player.sh does `reboot` when the player quits,
+#      which turns one crash into a boot loop you cannot interrupt.
+
+SD=/usr/data/mnt/sd_0
+SD_DEV=/dev/mmcblk0p1
+BASE=$SD/_r3proii
+FRONTENDS=$BASE/frontends
+CONFIG=$BASE/config.ini
+# Log to tmpfs first: at boot this script runs before the SD card is mounted, and writing to
+# $BASE then lands on the ubifs *under* the mount point, where it is invisible once the card
+# appears and where it slowly wears out internal flash. Mirrored to the card once it is up.
+LOG=/tmp/baselaunch.log
+SDLOG=$BASE/logs/baselaunch.log
+STOCK=/usr/bin/hiby_player
+
+CONTRACT=0
+DEVICE=r3proii
+SCREEN=480x720
+
+log() {
+    echo "$(cut -d' ' -f1 /proc/uptime) $*" >> "$LOG" 2>/dev/null
+    echo "baselaunch: $*"
+    [ -d "$BASE" ] && cp "$LOG" "$SDLOG" 2>/dev/null
+}
+
+sd_mounted() { grep -q " $SD " /proc/mounts 2>/dev/null; }
+
+# Mount the SD card ourselves.
+#
+# Nothing in the stock boot sequence mounts it. sys_server does, but only once the stock player asks:
+# measured at boot, /dev/mmcblk0p1 exists from the start and the card was still unmounted 60 seconds
+# later, then appeared moments after rescue fell back to the stock player. Replacing the player removes
+# the only thing that was asking, so the launcher has to do it.
+ensure_sd() {
+    sd_mounted && return 0
+
+    i=0
+    while [ $i -lt 40 ]; do             # 10 s for mdev to create the node; no card = no node
+        [ -b "$SD_DEV" ] && break
+        sleep 0.25
+        i=$((i + 1))
+    done
+    [ -b "$SD_DEV" ] || { log "no $SD_DEV - card not inserted?"; return 1; }
+
+    mkdir -p "$SD" 2>/dev/null
+    for fs in exfat vfat; do
+        if mount -t $fs -o rw,fmask=0022,dmask=0022,iocharset=utf8 "$SD_DEV" "$SD" 2>/dev/null; then
+            log "mounted $SD_DEV as $fs at $(cut -d' ' -f1 /proc/uptime) s"
+            return 0
+        fi
+    done
+
+    # Last chance: let whatever else might do it have a few seconds.
+    i=0
+    while [ $i -lt 40 ]; do
+        sd_mounted && { log "card appeared by other means"; return 0; }
+        sleep 0.25
+        i=$((i + 1))
+    done
+    log "could not mount $SD_DEV"
+    return 1
+}
+
+ini_get() {
+    # ini_get <section> <key>; last match wins, whitespace and ';' comments stripped.
+    [ -f "$CONFIG" ] || return 1
+    awk -v sect="$1" -v key="$2" '
+        /^[ \t]*[;#]/ { next }
+        /^[ \t]*\[/   { s = $0; gsub(/[][ \t]/, "", s); cur = s; next }
+        cur == sect {
+            line = $0; sub(/[;#].*/, "", line)
+            eq = index(line, "="); if (eq == 0) next
+            k = substr(line, 1, eq - 1); v = substr(line, eq + 1)
+            gsub(/^[ \t]+|[ \t]+$/, "", k); gsub(/^[ \t]+|[ \t]+$/, "", v)
+            if (k == key) out = v
+        }
+        END { if (out != "") print out }
+    ' "$CONFIG"
+}
+
+start_adb() {
+    # T90adb is named T so the stock rcS (which globs S??*) never runs it, which is why ADB dies on
+    # every reboot of the stock image. Start it ourselves, and keep going if it refuses.
+    [ -f /usr/data/disableadb ] && { log "adb disabled by /usr/data/disableadb"; return; }
+    if [ -x /etc/init.d/T90adb ]; then
+        /etc/init.d/T90adb start >/dev/null 2>&1
+    elif [ -x /etc/init.d/adb/S440adb ]; then
+        /etc/init.d/adb/S440adb start >/dev/null 2>&1
+    fi
+    log "adb requested"
+}
+
+# --- charging: the indicator, and what a frontend is told ---------------------------------------
+#
+# The LED under the power button shows whatever led_pattern says; the kernel's triggers do not reach it
+# (brightness does nothing in this driver), so the charging triggers never lit anything. And the gauge's
+# battery/status reads Discharging while charging. So the charger chip is followed here, every 5 s, and
+# every 2 s while a new connection is being judged.
+#
+#   state       when                                          LED
+#   unplugged   no cable                                      12, dim sky blue (lit = powered on)
+#   checking    plugged in, nothing to say yet                left as it was
+#   charging    the charger says Charging                     13, sky blue, slow blink
+#   (charging and full while the input is held at 500 mA: yellow-green, 15 and 14)
+#   full        Full, or charging or resting at 95 % or more  3, sky blue
+#   unstable    the charger keeps dropping, or a minute on a  10, magenta
+#               cable without charging below 95 %
+#
+# The first fault was seen on the device (2026-12-01): about 17 charger interrupts in 10 s and never a
+# charge, until the cable was pulled; plugging in gives one or so. It stays said until the cable is
+# out. The state is one word in $CHARGE_STATE (BASEOS_CHARGE_STATE).
+#
+# **The input current is 500 mA until the other end is known to give more** (input_current_limited).
+# HiBy's own player does this when a computer configures the port; without it, 2 A. Seen on the device,
+# 2026-12-01: with a C-to-A cable on a computer, whose USB-C port says no current (current_max 0), the
+# charger drops again and again at 2 A, and not at 500 mA written as the cable goes in; 2 A written
+# back brings the dropping back within 10 s. A C-to-C cable on a computer says 3 A, a C-to-C charger
+# 1.67 A, and a charger leaves the USB controller "powered" while a computer makes it "configured".
+# So the whole current is given only where the port says a current, or, 5 s after the cable, where the
+# controller shows no computer (powered, or not attached); anything else, and a state that cannot be
+# read, stays at 500 mA. With no cable it is already 500 mA, so there is no race when one goes in. A
+# charger is therefore held at 500 mA for its first seconds. When this stops, 2 A is written back.
+#
+# **The charge limit** ([charge] limit in config.ini: 99, the default, 80, 70, 60, or 100 for none).
+# At it, charging is stopped (step_charging_enabled = 0; the input goes on feeding the machine, so the
+# level falls only slowly), and started again 3 % below. **Only where the USB-C port says what current
+# the source can give** (fusb302-typec-source/current_max above 0): there a stop and a start have been
+# tried once, 2026-12-01, on a computer with a C-to-C cable at 99 %; where it reads 0 the start failed
+# once (a C-to-A cable). Not tried: a start after 3 % of fall, lower levels, hours of it, a suspend.
+# If the charger drops during or after a hold, that connection gets no more holds. Shown as full. It is
+# given back when the cable goes, when the port or the level stops being readable, and when this
+# stops or starts. In a suspend nothing here runs, so charging stays stopped until the machine wakes.
+#
+# Patterns 12 and 13 come with the image (tools/add_led_patterns.sh); without them 3 and 6 serve.
+TYPEC=/sys/class/power_supply/fusb302-typec-source/online
+CHARGER_STATUS=/sys/class/power_supply/mp2731-charger/status
+CAPACITY=/sys/class/power_supply/battery/capacity
+INTERRUPTS=/proc/interrupts
+LEDDIR=/sys/class/leds/sgm31324-leds
+CHARGE_STATE=/run/baseos-charge
+CHARGE_INPUT=/run/baseos-charge-input   # with a cable: the input current allowed, in uA
+SETTLE=5            # s after plugging in that are not judged
+WINDOW=10           # s over which interrupts are counted
+TOO_MANY=8          # of them in one window
+NO_CHARGE=60        # s on a cable without charging
+NEAR_FULL=95        # %
+IIN_LIM=/sys/class/power_supply/mp2731-charger/input_current_limited
+IIN_SMALL=500000    # what a computer's port is good for when it says nothing
+IIN_FULL=2000000    # the driver's own input_limit; read again when the monitor starts
+UDC_STATE=/sys/class/udc/13500000.otg_new/state
+SOURCE_UA=/sys/class/power_supply/fusb302-typec-source/current_max
+STEP_CHG=/sys/class/power_supply/mp2731-charger/step_charging_enabled
+LIMIT=99            # %, from [charge] limit
+LIMIT_BELOW=3       # % under it at which charging starts again
+
+charge_reset() {
+    PLUGGED_AT=; WINDOW_AT=; WINDOW_IRQS=; IDLE_AT=; FAULT=; STATE_NOW=; LED_NOW=
+    HELD=; HOLDS=0; LIMIT_OFF=
+    LIMITED=; INPUT_SAID=
+}
+
+limit_from() {      # limit_from <the setting>: the limit to keep to
+    case "$1" in
+        99|80|70|60|100) echo "$1" ;;
+        *) echo 99 ;;
+    esac
+}
+
+step_write() { { echo "$1" > "$STEP_CHG"; } 2>/dev/null; }
+
+limit_release() {
+    [ -n "$HELD" ] || return 0
+    step_write 1
+    HELD=
+}
+
+limit_off() {       # the charger dropped: after a hold, this connection gets no more
+    [ $HOLDS -gt 0 ] && [ -z "$LIMIT_OFF" ] && log "charging: dropping after a hold, no limit on this connection"
+    [ $HOLDS -gt 0 ] && LIMIT_OFF=1
+    limit_release
+}
+
+limit_step() {      # limit_step <level>
+    ua=0
+    read -r ua < "$SOURCE_UA" 2>/dev/null
+    if [ "$LIMIT" -ge 100 ] || [ -n "$LIMIT_OFF" ] || ! [ "$ua" -gt 0 ] 2>/dev/null || ! [ "$1" -gt 0 ] 2>/dev/null; then
+        limit_release
+    elif [ -n "$HELD" ]; then
+        [ "$1" -le $((LIMIT - LIMIT_BELOW)) ] && limit_release
+    elif [ "$1" -ge "$LIMIT" ] && step_write 0; then
+        HELD=1; HOLDS=$((HOLDS + 1))
+        [ $HOLDS = 1 ] && log "charging held at the $LIMIT % limit"
+    fi
+    return 0
+}
+
+input_write() { { echo "$1" > "$IIN_LIM"; } 2>/dev/null; }
+
+input_step() {      # input_step <now> <plugged>: the input current for what is at the other end
+    want=$IIN_SMALL
+    if [ "$2" = 1 ]; then
+        ua=0
+        read -r ua 2>/dev/null < "$SOURCE_UA"
+        if [ "$ua" -gt 0 ] 2>/dev/null; then
+            want=$IIN_FULL
+        elif [ $(($1 - PLUGGED_AT)) -ge $SETTLE ]; then
+            port=
+            read -r port 2>/dev/null < "$UDC_STATE"
+            case "$port" in powered|"not attached") want=$IIN_FULL ;; esac
+        fi
+    fi
+    set_to=
+    read -r set_to 2>/dev/null < "$IIN_LIM"
+    [ "$set_to" = "$want" ] || input_write "$want"
+    # For a frontend, and for the indicator's colour: only with a cable.
+    if [ "$2" = 1 ]; then
+        [ "$want" = "$IIN_SMALL" ] && LIMITED=1 || LIMITED=
+        if [ "$want" != "$INPUT_SAID" ]; then
+            INPUT_SAID=$want
+            { echo "$want" > "$CHARGE_INPUT"; } 2>/dev/null
+        fi
+    else
+        LIMITED=
+        if [ -n "$INPUT_SAID" ] || [ -e "$CHARGE_INPUT" ]; then rm -f "$CHARGE_INPUT"; INPUT_SAID=; fi
+    fi
+}
+
+led_write() { { echo "$1" > "$LEDDIR/led_pattern"; } 2>/dev/null; }
+
+led_show() {        # led_show <pattern> <one every image has>
+    [ -n "$LED_QUIET" ] && return 0
+    [ "$1" = "$LED_NOW" ] && return 0
+    led_write "$1" || led_write "$2"
+    LED_NOW=$1
+}
+
+charge_says() {     # charge_says <state>
+    case "$1" in
+        unplugged) led_show 12 3 ;;
+        charging)  if [ -n "$LIMITED" ]; then led_show 15 8; else led_show 13 6; fi ;;
+        full)      if [ -n "$LIMITED" ]; then led_show 14 8; else led_show 3 3; fi ;;
+        unstable)  led_show 10 10 ;;
+    esac
+    if [ "$1" != "$STATE_NOW" ]; then
+        STATE_NOW=$1
+        { echo "$1" > "$CHARGE_STATE"; } 2>/dev/null
+    fi
+}
+
+charge_irqs() {     # the charger's interrupt count into IRQS, without starting a process
+    IRQS=0
+    while read -r _ count rest; do
+        case "$rest" in *mp2731_irq*) IRQS=$count ;; esac
+    done < "$INTERRUPTS"
+}
+
+charge_step() {     # charge_step <now, whole seconds>
+    now=$1; plugged=0; said=; cap=0
+    read -r plugged < "$TYPEC" 2>/dev/null
+    if [ "$plugged" != 1 ]; then
+        input_step "$now" 0
+        limit_release; HOLDS=0; LIMIT_OFF=
+        PLUGGED_AT=; WINDOW_AT=; IDLE_AT=; FAULT=
+        charge_says unplugged
+        return 0
+    fi
+    [ -n "$PLUGGED_AT" ] || PLUGGED_AT=$now
+    input_step "$now" 1
+    if [ $((now - PLUGGED_AT)) -lt $SETTLE ]; then charge_says checking; return 0; fi
+    read -r said < "$CHARGER_STATUS" 2>/dev/null
+    read -r cap < "$CAPACITY" 2>/dev/null
+
+    charge_irqs
+    if [ -z "$WINDOW_AT" ]; then
+        WINDOW_AT=$now; WINDOW_IRQS=$IRQS
+    elif [ $((now - WINDOW_AT)) -ge $WINDOW ]; then
+        n=$((IRQS - WINDOW_IRQS))
+        [ $n -ge $TOO_MANY ] && limit_off
+        if [ $n -ge $TOO_MANY ] && [ "$FAULT" != dropping ]; then
+            FAULT=dropping
+            log "charging unstable: $n charger interrupts in $((now - WINDOW_AT)) s, '$said', battery $cap %"
+        fi
+        WINDOW_AT=$now; WINDOW_IRQS=$IRQS
+    fi
+
+    if [ -n "$FAULT" ]; then limit_release; else limit_step "$cap"; fi
+
+    resting=0
+    [ "$said" = "Not charging" ] && [ "$cap" -ge $NEAR_FULL ] 2>/dev/null && resting=1
+    if [ "$said" = Charging ] || [ "$said" = Full ] || [ $resting = 1 ] || [ -n "$HELD" ]; then
+        IDLE_AT=
+        [ "$FAULT" = idle ] && FAULT=
+    else
+        [ -n "$IDLE_AT" ] || IDLE_AT=$now
+        if [ -z "$FAULT" ] && [ $((now - IDLE_AT)) -ge $NO_CHARGE ] && [ "$cap" -lt $NEAR_FULL ] 2>/dev/null; then
+            FAULT=idle
+            log "charging unstable: no charge for $((now - IDLE_AT)) s on a cable, '$said', battery $cap %"
+        fi
+    fi
+
+    if [ -n "$FAULT" ]; then charge_says unstable
+    elif [ -n "$HELD" ] || [ "$said" = Full ] || [ $resting = 1 ]; then charge_says full
+    elif [ "$said" = Charging ] && [ "$cap" -ge $NEAR_FULL ] 2>/dev/null; then charge_says full
+    elif [ "$said" = Charging ]; then charge_says charging
+    else charge_says checking
+    fi
+}
+
+# Seconds until the next look. Quick only while something is being decided; on the battery a look is
+# one file, whether there is a cable, and in a suspend nothing here runs at all.
+charge_interval() {
+    if [ "$STATE_NOW" = checking ]; then INTERVAL=2; else INTERVAL=5; fi
+    echo $INTERVAL
+}
+
+led_off_asked() {
+    [ "$(ini_get led pattern)" = off ]
+}
+
+MONITOR=
+LED_QUIET=
+charge_monitor_start() {
+    [ -z "$MONITOR" ] && [ -d "$LEDDIR" ] || return 0
+    # With the indicator switched off the charger is still looked after.
+    LED_QUIET=
+    led_off_asked && LED_QUIET=1
+    full=
+    read -r full < /sys/module/mp2731/parameters/input_limit 2>/dev/null
+    [ "$full" -gt 0 ] 2>/dev/null && IIN_FULL=$full
+    LIMIT=$(limit_from "$(ini_get charge limit)")
+    # A hold left behind by a monitor that was killed would never be given back otherwise.
+    step_write 1
+    (
+        charge_reset
+        while :; do
+            read -r up _ < /proc/uptime
+            charge_step "${up%.*}"
+            charge_interval >/dev/null
+            sleep "$INTERVAL"
+        done
+    ) 9>&- &
+    MONITOR=$!
+}
+
+charge_monitor_stop() {     # the indicator back to plain, for whoever is next
+    [ -n "$MONITOR" ] || return 0
+    kill "$MONITOR" 2>/dev/null
+    wait "$MONITOR" 2>/dev/null
+    MONITOR=
+    # The monitor's own memory went with it: what it had limited or stopped is given back.
+    input_write "$IIN_FULL"
+    step_write 1
+    rm -f "$CHARGE_STATE" "$CHARGE_INPUT"
+    [ -n "$LED_QUIET" ] || led_write 3
+}
+# --- end of charging
+
+# The indicator from the start of the boot: plain sky blue until the charger is followed.
+# `[led] pattern = off` keeps it dark.
+setup_led() {
+    [ -d "$LEDDIR" ] || return 0
+    echo none > "$LEDDIR/trigger" 2>/dev/null
+    if led_off_asked; then
+        led_write 0
+        log "led off by config"
+    else
+        led_write 3
+    fi
+}
+
+# Claim /dev/sa_hgl_dma, if a frontend asks for it. OFF by default.
+#
+# This was added believing it was the audio path's missing precondition. It is not: reading the driver
+# afterwards showed sa_hgl_dma is SmartAction's *user DMA* engine - mmap plus
+# dmaengine_prep_interleaved_dma, which is 2D block movement, i.e. graphics. That also explains why the
+# stock player drew nothing when its own open failed with ENOMEM, while still running fine otherwise.
+# Holding hw:0,0's real precondition is still unknown (measurements/0008).
+#
+# It is kept because the finding underneath is real and useful: the buffer is 6 MiB of physically
+# *contiguous* memory allocated at open(), and on a 56 MiB machine that only succeeds early - measured,
+# it works at 4.4 s and fails at 273 s with 2.3 MB free and at 6 min with 9.6 MB free. Anything that
+# wants it must claim it during boot and never let go. Until a frontend actually uses it, claiming it
+# only costs 6 MiB of a small machine, so the default is off.
+claim_audio_dma() {
+    [ -e /dev/sa_hgl_dma ] || { log "no /dev/sa_hgl_dma"; return 1; }
+    if exec 9<>/dev/sa_hgl_dma 2>/dev/null; then
+        log "sa_hgl_dma claimed at $(cut -d' ' -f1 /proc/uptime) s, free $(sed -n 's/MemFree: *//p' /proc/meminfo)"
+        return 0
+    fi
+    log "AUDIO DMA CLAIM FAILED - audio will not work this boot, and opening the PCM would reboot the device"
+    return 1
+}
+
+wake_panel() {
+    # jzfb only scans out after the driver is poked; the boot logo tool does this for us at boot, but
+    # after a frontend exits the panel can be left blanked. See measurements/0003.
+    echo 0 > /sys/class/graphics/fb0/blank 2>/dev/null
+    b=$(cat /sys/class/backlight/backlight_pwm0/brightness 2>/dev/null)
+    [ "${b:-0}" -gt 0 ] 2>/dev/null || echo 60 > /sys/class/backlight/backlight_pwm0/brightness 2>/dev/null
+}
+
+# What went wrong, on the panel. These are pictures made beforehand (tools/make_screens.py): what is
+# missing or broken at this point is the only thing that could have drawn a message, and the image
+# carries no program of ours to draw one. Anything unexpected only means no picture - it must never
+# stand between a failure and the stock player.
+SCREENS=/usr/share/baselaunch
+FB=/dev/fb0
+FBSYS=/sys/class/graphics/fb0
+SCREEN_SECONDS=8
+
+show_screen() {
+    pic="$SCREENS/$1.rgb565.gz"
+    [ -f "$pic" ] || return 0           # a launcher from the card on an image without the pictures
+    bpp=$(cat "$FBSYS/bits_per_pixel" 2>/dev/null)
+    stride=$(cat "$FBSYS/stride" 2>/dev/null)
+    if [ "$bpp" != 16 ] || [ "$stride" != 960 ]; then
+        log "screen '$1' not shown: framebuffer is $bpp bit, $stride bytes a line"
+        return 0
+    fi
+    wake_panel
+    if ! { gzip -dc "$pic" > "$FB"; } 2>/dev/null; then
+        log "screen '$1' not shown: cannot write $FB"
+        return 0
+    fi
+    # The panel does not scan the framebuffer out until the driver is told to; this is FBIOPAN_DISPLAY
+    # through sysfs, and 0,0 also covers a frontend that left another page showing.
+    echo 0,0 > "$FBSYS/pan" 2>/dev/null
+    log "screen '$1' shown"
+    sleep "$SCREEN_SECONDS"
+}
+
+rescue_screen_for_no_frontend() {
+    if sd_mounted; then echo no-frontend; else echo no-card; fi
+}
+
+resolve_inputs() {
+    # Key codes and nodes are measured in measurements/0002. Devices are enumerated rather than
+    # hard-coded because the order is not guaranteed.
+    BASEOS_INPUT_KEYS=""
+    BASEOS_INPUT_TOUCH=""
+    for d in /sys/class/input/event*; do
+        [ -e "$d" ] || continue
+        n=$(basename "$d")
+        name=$(cat "$d/device/name" 2>/dev/null)
+        case "$name" in
+            *goodix*|*touch*|*ts*) [ -z "$BASEOS_INPUT_TOUCH" ] && BASEOS_INPUT_TOUCH=/dev/input/$n ;;
+            *) [ -z "$BASEOS_INPUT_KEYS" ] && BASEOS_INPUT_KEYS=/dev/input/$n ;;
+        esac
+    done
+    export BASEOS_INPUT_KEYS BASEOS_INPUT_TOUCH
+}
+
+valid_frontend() {
+    id="$1"
+    [ -n "$id" ] || return 1
+    [ -d "$FRONTENDS/$id" ] || return 1
+    [ -f "$FRONTENDS/$id/manifest.ini" ] || return 1
+    [ -x "$FRONTENDS/$id/launch.sh" ] || return 1
+    return 0
+}
+
+run_frontend() {
+    id="$1"
+    dir="$FRONTENDS/$id"
+    export BASEOS_CONTRACT="$CONTRACT" BASEOS_DEVICE="$DEVICE" BASEOS_SCREEN="$SCREEN"
+    export BASEOS_FB=/dev/fb0 BASEOS_SD="$SD" BASEOS_DATA="$dir/data"
+    export BASEOS_CHARGE_STATE="$CHARGE_STATE"
+    export BASEOS_CHARGE_INPUT="$CHARGE_INPUT"
+    export PATH="/bin:/sbin:/usr/bin:/usr/sbin"
+    mkdir -p "$BASEOS_DATA" 2>/dev/null
+    resolve_inputs
+    wake_panel
+    log "starting frontend '$id'"
+    ( cd "$dir" && ./launch.sh )
+    rc=$?
+    log "frontend '$id' exited rc=$rc"
+    return $rc
+}
+
+# Run the stock player, optionally under strace. Booting straight into stock is how we compare against
+# it: some of what it does can only be seen when it succeeds, and some of that only succeeds early in a
+# boot (the audio DMA buffer, for one). Set [launch] default = stock, and [launch] strace = 1 to record.
+run_stock() {
+    charge_monitor_stop
+    [ -x "$STOCK" ] || { log "no stock player to fall back to"; return; }
+    wake_panel
+
+    # Optional: watch the mixer while the stock player runs. The interesting writes happen within a
+    # second of it starting, far too early to attach from the host, so it has to be launched from here.
+    # [launch] mixerlog = /path/to/a/binary/supporting/--mixerlog
+    mlbin=$(ini_get launch mixerlog)
+    mlpid=""
+    if [ -n "$mlbin" ] && [ -x "$mlbin" ]; then
+        "$mlbin" --mixerlog "$BASE/logs/mixer.log" >/dev/null 2>&1 &
+        mlpid=$!
+        log "mixer logging to $BASE/logs/mixer.log"
+    fi
+
+    if [ "$(ini_get launch strace)" = "1" ] && command -v strace >/dev/null 2>&1; then
+        out="$BASE/logs/stock-trace.log"
+        secs=$(ini_get launch strace_seconds)
+        [ -n "$secs" ] || secs=120
+        log "tracing the stock player into $out for ${secs}s"
+        rm -f "$out"
+        strace -f -tt -e trace=openat,open,ioctl,close,ioperm -o "$out" "$STOCK" &
+        spid=$!
+        i=0
+        while [ "$i" -lt "$secs" ]; do
+            kill -0 "$spid" 2>/dev/null || break
+            sleep 1
+            i=$((i + 1))
+        done
+        kill "$spid" 2>/dev/null
+        killall strace 2>/dev/null
+        killall hiby_player 2>/dev/null
+        [ -n "$mlpid" ] && kill "$mlpid" 2>/dev/null
+        sync
+        log "trace finished, $(wc -c < "$out" 2>/dev/null) bytes"
+    else
+        log "starting the stock player"
+        "$STOCK"
+        log "stock player exited rc=$?"
+        [ -n "$mlpid" ] && kill "$mlpid" 2>/dev/null
+    fi
+}
+
+# A one-shot request from a frontend: "the next boot is the stock player's". Starting stock in the
+# middle of a boot, over a running frontend's leftovers, did not work when tried; at the start
+# of a boot is when it has been seen playing (measurements/0008). The note is removed and synced
+# *before* stock starts, so however that goes, a power cycle comes back to the frontend.
+stock_once() {
+    [ -f "$BASE/stock-once" ] || return 0
+    rm -f "$BASE/stock-once"
+    sync
+    if [ -f "$BASE/stock-once" ]; then
+        log "cannot remove $BASE/stock-once - ignoring it rather than booting stock for ever"
+        return 0
+    fi
+    log "one-shot request for the stock player"
+    exec 9>&- 2>/dev/null
+    run_stock
+}
+
+rescue() {
+    # rescue <reason> [picture]. No picture when somebody asked for this.
+    # No UI to offer choices with yet - that needs a frontend, which is exactly what is broken here.
+    # So rescue means: ADB up, the reason on the panel, the stock player if it exists, and a marker the
+    # host can read.
+    log "RESCUE: $1"
+    if sd_mounted; then
+        mkdir -p "$BASE/logs" 2>/dev/null
+        echo "$(date) $1" > "$BASE/rescue" 2>/dev/null
+        cp "$LOG" "$SDLOG" 2>/dev/null
+    fi
+    start_adb
+    wake_panel
+    [ -n "${2:-}" ] && show_screen "$2"
+    run_stock
+    # If even the stock player is gone, idle instead of exiting: exiting would let init respawn us into
+    # a tight loop, and the device would be hot and unreachable.
+    while true; do sleep 3600; done
+}
+
+# ---------------------------------------------------------------- main
+
+log "baselaunch start, contract $CONTRACT"
+
+start_adb
+ensure_sd
+mkdir -p "$BASE/logs" 2>/dev/null   # only now: before the mount this would land on the ubifs
+log "sd $(sd_mounted && echo mounted || echo MISSING)"
+
+# Only if asked, and as early as the config can be read - the window is small, since every second of
+# boot costs contiguous memory. Mounting the card takes 0.02 s once the node exists, so reading the
+# setting first is cheap enough to be worth it.
+if [ ! -e /proc/self/fd/9 ] && [ "$(ini_get launch claim_dma)" = "1" ]; then claim_audio_dma; fi
+
+setup_led
+
+# Development escape hatch: if the card carries its own launcher, run that instead. Everything in this
+# file lives in a read-only squashfs, so without this every launcher change would mean building and
+# flashing an image. Guarded against recursion; ignored if the card is not mounted.
+if [ -z "${BASELAUNCH_FROM_SD:-}" ] && sd_mounted && [ -x "$BASE/baselaunch" ]; then
+    if ! cmp -s "$BASE/baselaunch" /usr/bin/baselaunch; then
+        log "handing over to $BASE/baselaunch"
+        BASELAUNCH_FROM_SD=1 export BASELAUNCH_FROM_SD
+        exec "$BASE/baselaunch"
+    fi
+fi
+
+if [ -f "$BASE/rescue-now" ]; then
+    rm -f "$BASE/rescue-now"
+    rescue "requested by $BASE/rescue-now"
+fi
+
+stock_once
+
+want=$(ini_get launch default)
+[ -n "$want" ] || want=$(ls "$FRONTENDS" 2>/dev/null | head -n 1)
+
+# "stock" is not a frontend: hand the device to HiBy's own player and stay out of the way. Used to
+# compare behaviour, and the only way to watch it do things that need the DMA buffer we would
+# otherwise be holding.
+if [ "$want" = "stock" ]; then
+    log "config asks for the stock player"
+    exec 9>&- 2>/dev/null   # release the audio DMA - the stock player needs it, and only one holder fits
+    run_stock
+    # Do not go to rescue: rescue runs the stock player again, and with tracing on that would loop
+    # forever. Come back to a frontend instead, so the device is usable without editing config.ini.
+    want=$(ls "$FRONTENDS" 2>/dev/null | grep -v '^stock$' | head -n 1)
+    log "back from stock, continuing with '${want:-none}'"
+fi
+
+if ! valid_frontend "$want"; then
+    rescue "no valid frontend (wanted '${want:-none}')" "$(rescue_screen_for_no_frontend)"
+fi
+
+# Crash loop guard: three exits inside ten seconds each means the frontend cannot start at all.
+charge_monitor_start
+
+crashes=0
+last_start=0
+while true; do
+    start=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+    run_frontend "$want"
+    rc=$?
+    end=$(cut -d' ' -f1 /proc/uptime | cut -d. -f1)
+    ran=$((end - start))
+
+    case "$rc" in
+        0)  log "frontend asked to exit"; rescue "frontend exited cleanly" ;;
+        10) next=$(cat "$FRONTENDS/$want/data/../next" 2>/dev/null)
+            if valid_frontend "$next"; then
+                log "switching to '$next'"
+                want="$next"; crashes=0; continue
+            fi
+            log "switch requested to invalid '$next', restarting '$want'" ;;
+        11) log "reboot requested"; sync; reboot; sleep 30 ;;
+        12) log "power off requested"; sync; poweroff; sleep 30 ;;
+    esac
+
+    if [ "$ran" -lt 10 ]; then
+        crashes=$((crashes + 1))
+        log "short run ($ran s), crash $crashes of 3"
+        [ "$crashes" -ge 3 ] && rescue "'$want' crashed 3 times in a row" frontend-stopped
+    else
+        crashes=0
+    fi
+    sleep 1
+done

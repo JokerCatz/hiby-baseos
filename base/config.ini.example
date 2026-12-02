@@ -1,0 +1,8 @@
+; BaseOS launcher configuration
+[launch]
+default = hiby-shell
+
+; The indicator LED under the power button follows charging (docs/FRONTEND_CONTRACT.md, "Charging").
+; pattern = off keeps it dark; nothing else here changes it.
+[led]
+;pattern = off
