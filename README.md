@@ -11,12 +11,12 @@ Paths into `hiby-shell` in these documents expect the two repositories to be che
 
 ## Warning: read before installing
 
-- **Your hearing.** Do not count on any hardware volume: our measurements found no hardware
-  attenuation in the path ([measurements/0010](measurements/0010-port-routing-and-volume.md)), so a
-  software fault can be full output. The stock firmware warns above **34** (3.5 mm) and **28** (4.4 mm)
-  and locks at **55** and **43**. BaseOS itself enforces no volume limit. The reference frontend,
-  hiby-shell, limits volume to the lock level and above the warning level shows a notice, **without
-  asking for confirmation**. Start low, with nothing in or on your ears.
+- **Your hearing.** The DAC's own volume register works and is what the reference frontend uses on the
+  3.5 mm and 4.4 mm jacks ([measurements/0044](measurements/0044-the-dac-volume-works.md)); it cannot be
+  read back, and the samples reach it at full scale, so a software fault can be full output. The stock
+  firmware warns above **34** (3.5 mm) and **28** (4.4 mm) and locks at **55** and **43**. BaseOS itself
+  enforces no volume limit, and hiby-shell lets the volume go to 100 on both jacks: above the warning level
+  it shows a notice, **without asking for confirmation**. Start low, with nothing in or on your ears.
 - **Flashing can brick the device. No warranty.** You flash a modified firmware image at your own
   risk. Read [docs/SAFETY_AND_RECOVERY.md](docs/SAFETY_AND_RECOVERY.md) first, and keep a stock
   `.upt` at hand. The recovery path there has been tried on one R3 Pro II.
@@ -30,11 +30,12 @@ Paths into `hiby-shell` in these documents expect the two repositories to be che
   (see "The audio driver" below). In hiby-shell, the `HSH_PERIOD` variable can bring that about.
 - **Not affiliated with HiBy.** This is an independent project, not made, endorsed or supported by
   HiBy. Names and trademarks belong to their owners.
-- **Do not share the images you build.** `tools/build_image.sh` (and `kernel/soc_aic/make_baseos.sh`,
-  which uses it) takes a firmware `.upt` made of HiBy's (see "What an image is built from"), keeps its kernel, repacks its whole root file system with
-  `base/overlay/` added, and writes a new `.upt`: that file is HiBy's firmware, changed. Share the
-  scripts, not their output. The same goes for `kernel/soc_aic/helper/`'s `expect.h` and what is
-  built from it, which hold words of HiBy's module.
+- **The image contains HiBy's firmware.** The release image `r3proii-baseos-DATE.upt` is HiBy's firmware 1.4
+  (via the community build hiby-mods v1.5), changed. It stays HiBy's: it is not covered by this
+  repository's licence, and it is offered for personal use, research and education, at your own risk, with
+  no warranty, and **taken down if HiBy or another rights holder objects**. What it holds, whose it is, the
+  free-software parts and where their source is, and what is not resolved: [docs/IMAGE_NOTICE.md](docs/IMAGE_NOTICE.md).
+  Please do not pass on other firmware files (the stock `.upt`, extracted files, and `kernel/soc_aic/helper/`'s `expect.h`, which holds words of HiBy's module): this repository does not.
 
 The other half of this repository is `measurements/`: what this hardware really does, measured on the
 device and written down. That part is useful whatever frontend you write, and to the R1, the R3 II and
@@ -46,6 +47,11 @@ the Tempotec V1, which are the same SoC.
 > hardware rules live in hiby-shell's `hal.c`. The other players named above have not been tried. See
 > docs/ROADMAP.md.
 > 中文說明：[README.zh-TW.md](README.zh-TW.md)
+>
+> **The release carries the image**, with [docs/IMAGE_NOTICE.md](docs/IMAGE_NOTICE.md) and its SHA-256. It is
+> HiBy's firmware, changed; read that notice first. You can also build it yourself from the community file
+> ("What an image is built from", below). The player that runs on it has its own release, with a TF-card
+> package: [hiby-shell](https://github.com/JokerCatz/hiby-shell/releases).
 
 ## Idea
 
@@ -113,7 +119,8 @@ USB modes, ADB. BaseOS does those once, documents them with measurements, and le
 ([COPYING](kernel/soc_aic/COPYING)). Code from GPL projects (open_hiby_player,
 Compás Player, Rockbox) must not be copied in under it.
 
-This repository must **not** contain HiBy's proprietary binaries or copied firmware files.
+This repository's git history must **not** contain HiBy's proprietary binaries or copied firmware files.
+The built image is offered only as a release file, never committed (CLAUDE.md, rule 8).
 Use `tools/extract_stock.sh` to unpack firmware locally; `stock/` is git-ignored.
 
 ## What an image is built from

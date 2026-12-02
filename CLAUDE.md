@@ -62,8 +62,13 @@ hiby-shell/docs/DEVELOPING.md. The screen being off does not stop you checking t
    Use `killall hiby_player.sh; killall hiby_player` and warn the maintainer that audio may need a reboot to recover.
 6. Keep ADB reachable. Never create `/usr/data/disableadb`. Never stop adbd.
 7. Put test binaries and logs on the SD card (`/usr/data/mnt/sd_0/`), not internal flash.
-8. Do not commit HiBy proprietary files (binaries, `.upt`, extracted rootfs, `ot_devices.json` copies).
-   Summaries of facts and numbers are fine. `stock/` and `measurements/results/` raw dumps are git-ignored.
+8. Do not commit HiBy proprietary files (binaries, `.upt`, extracted rootfs, `ot_devices.json` copies) to git.
+   Summaries of facts and numbers are fine. **The one exception is the built image** (changed 2026-12-03 at
+   the maintainer's decision, the maintainer bearing the risk): the `.upt` that `make_baseos.sh` builds may be
+   attached to a GitHub **release** (never committed), only together with `docs/IMAGE_NOTICE.md` and the
+   checksum, and only the image the maintainer names. It contains HiBy's firmware, which stays HiBy's; if HiBy
+   or a rights holder objects, take the asset down at once. Nothing else of HiBy's (stock `.upt`, extracted
+   files, dumps) is ever published. `stock/` and `measurements/results/` raw dumps are git-ignored.
 
 ## Device facts you will need
 
