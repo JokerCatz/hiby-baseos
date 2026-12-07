@@ -1,6 +1,6 @@
 # Notice for the BaseOS firmware image
 
-This notice ships with the image `r3proii-baseos-2026-12-01.upt`. Read it before you flash.
+This notice ships with the image `r3proii-baseos-2026-12-07.upt`. Read it before you flash.
 
 ## 1. In short
 
@@ -21,16 +21,16 @@ This notice ships with the image `r3proii-baseos-2026-12-01.upt`. Read it before
 
 | | |
 |---|---|
-| Name | `r3proii-baseos-2026-12-01.upt` |
+| Name | `r3proii-baseos-2026-12-07.upt` |
 | Size | 41631744 bytes |
-| SHA-256 | `98c56c0d2fcbf6ec856254c7c93744d9e7d0af420ce88286b4bdd42d33174e3a` |
-| Built by | `kernel/soc_aic/make_baseos.sh` (which runs `tools/build_image.sh`) from the file in layer 2 below |
+| SHA-256 | `f9509953e85de23c3048757678fb08c9364d4fbc3c3a14aa882dd3af3fb60d69` |
+| Built by | `kernel/soc_aic/make_baseos.sh` (which runs `tools/build_image.sh`), then `kernel/sound_card/make_image.sh`, then `kernel/touch/make_image.sh`, from the file in layer 2 below |
 
-Check it before use: `sha256sum r3proii-baseos-2026-12-01.upt` must print the value above. A `.upt` is an
+Check it before use: `sha256sum r3proii-baseos-2026-12-07.upt` must print the value above. A `.upt` is an
 ISO 9660 file (`7z x` opens it) holding `ota_v0/xImage.*` (the kernel), `ota_v0/rootfs.squashfs.*` (the
 root file system, in chunks) and their md5 files. `tools/extract_stock.sh` unpacks one for inspection.
 
-Checked on 2026-12-03 by unpacking this file: the kernel inside is byte-identical to the one in HiBy's
+Checked on 2026-12-07 by unpacking this file and the previous release's image (`r3proii-baseos-2026-12-01.upt`): the kernel is the same in both (MD5 `0d8c3e34aa43990d41c89a5ad53adbb3` of the joined `xImage` chunks), and the root file systems differ in five files only: `etc/init.d/S22audio`, `module_driver/leds_sgm31324_add.sh`, `module_driver/x1600_hiby_r3proii_sound_card.ko`, `module_driver/gt9xx_touch.ko` and `usr/bin/baselaunch`. Checked on 2026-12-03 by unpacking the earlier file: the kernel inside is byte-identical to the one in HiBy's
 1.4 image and in hiby-mods v1.5.
 
 ## 3. What the image is made of
@@ -43,6 +43,8 @@ Checked on 2026-12-03 by unpacking this file: the kernel inside is byte-identica
 | 4 | **Our boot loader script** `etc/init.d/S22audio` (new file) and `kernel/soc_aic/loader/` | ours, **GPL-2.0** (kernel/soc_aic/COPYING) | checked |
 | 5 | **Our edits to two of HiBy's scripts**: `module_driver/driver_default_init_script.sh` (two `sh` lines removed, loaded by S22audio instead) and `module_driver/leds_sgm31324_add.sh` (four indicator LED patterns added, by `tools/add_led_patterns.sh`) | HiBy's files, changed by us | checked |
 | 6 | **Our mended `soc_aic.ko`** (SHA-256 `345243e33d1ec67d98a57c0fc544b0baa99dbab4e1370913c5b491cb61074967`), built from [edlf/hiby-custom-kernel](https://github.com/edlf/hiby-custom-kernel) (GPL-2.0, commit 6cd42db) with our patches `kernel/soc_aic/0001` to `0004` | the module and our patches: **GPL-2.0**. Its `license=` string is `GPL` | checked: the file's strings; commit and patches from `kernel/soc_aic/README.md` |
+| 7 | **The sound card module** `module_driver/x1600_hiby_r3proii_sound_card.ko` (MD5 `4b8a17ccaea9ec25a68a661c0c8f6a24`) in place of HiBy's (MD5 `d9e5ae67f50661c8111abcc5f94fbd6d`): the module from [edlf/hiby-custom-kernel](https://github.com/edlf/hiby-custom-kernel) (commit 6cd42db), built unchanged, by `kernel/sound_card/`. It mutes the outputs and powers the DAC down before a suspend, so that playing after a resume does not hang the device | **GPL-2.0** (`kernel/sound_card/COPYING`) | checked: MD5 of the file in the image; behaviour compared with HiBy's module on made-up input (`kernel/sound_card/README.md`) |
+| 8 | **One instruction of HiBy's touch driver**, `module_driver/gt9xx_touch.ko` (HiBy's MD5 `1af724abfa92a502c5b726bc9c48ef22`, ours `ed9c932bde81f53b2a4f2a82fb9311ad`): the branch that skips a touch point when fewer than two jiffies have passed since the last one is replaced by a nop (four bytes), by `kernel/touch/make_image.sh`. The panel then reports its own rate and up to five fingers (`docs/TOUCH.md`). Nothing of HiBy's is kept in this repository | HiBy's file, changed by us; the script is ours, **LGPL-2.1-or-later** | checked: the script refuses an image in which anything else differs |
 
 What hiby-mods v1.5 changes against stock 1.4 (checked: a comparison of the two root file systems; the
 kernel and all of `module_driver/` are the same): the boot logos in `etc/`, `usr/bin/adbon` (a backup
@@ -69,7 +71,7 @@ that is the only hint to versions we have not read.
 |---|---|---|---|---|
 | Linux kernel (`xImage`, gzip-compressed inside the u-boot wrapper) | 4.4.94+, `#15 PREEMPT`, built 2026-01-16 with Ingenic gcc 5.2.0 (read from the decompressed image) | GPL-2.0 | checked | **Not located** for this exact build. Vendor kernel from Ingenic's X1600 SDK as modified by HiBy. [edlf/hiby-custom-kernel](https://github.com/edlf/hiby-custom-kernel) (GPL-2.0) is a build kit for the same kernel version that applies patches to Ingenic's SDK kernel (4.4.94, `ingenic-linux-kernel4.4.94-x1600-v6.0-20240606`); its README (read 2026-12-03) says the SDK is not redistributable and must be obtained separately. We have not verified that its output equals HiBy's kernel. |
 | `soc_aic.ko`, mended | vermagic 4.4.94+ | GPL-2.0 | checked | `kernel/soc_aic/` in this repository; the base source is `modules/soc_aic` of edlf/hiby-custom-kernel at commit 6cd42db |
-| 31 other modules in `/module_driver/` (32 in all) | vermagic 4.4.94+ | all carry `license=GPL` or `GPL v2`, except `cywdhd.ko`: `GPL and additional rights` | checked (the `license=` strings) | edlf/hiby-custom-kernel has public sources for 20 of them, by directory name: `axp2101, cw2015, i2c_gpio_add, keyboard_gpio_add, pwm_backlight, rmem_manager, sa_config_module, sa_earpods_adc, sa_hgl_dma, sa_sound_switch, soc_adc, soc_aic, soc_efuse, soc_fb, soc_gpio, soc_i2c, soc_msc, soc_pwm, soc_utils, utils` (README read 2026-12-03). That these equal HiBy's binaries is **not verified**. Not found in that list: `codec_cs43198_dual, cywdhd, fusb302b_add, gpio_aw95016_add, gt9xx_touch, keyboard_adc, lcd_st7701_sbtc033001, leds_sgm31324_add, mp2731, sa_sound_hbc3000, sau, x1600_hiby_r3proii_sound_card` (its `boards/` directories were not searched) |
+| 30 other modules in `/module_driver/` (32 in all; layers 6 and 7 are ours, layer 8 is HiBy's with one instruction changed) | vermagic 4.4.94+ | all carry `license=GPL` or `GPL v2`, except `cywdhd.ko`: `GPL and additional rights` | checked (the `license=` strings) | edlf/hiby-custom-kernel has public sources for 20 of them, by directory name: `axp2101, cw2015, i2c_gpio_add, keyboard_gpio_add, pwm_backlight, rmem_manager, sa_config_module, sa_earpods_adc, sa_hgl_dma, sa_sound_switch, soc_adc, soc_aic, soc_efuse, soc_fb, soc_gpio, soc_i2c, soc_msc, soc_pwm, soc_utils, utils` (README read 2026-12-03). That these equal HiBy's binaries is **not verified**. Not found in that list: `codec_cs43198_dual, cywdhd, fusb302b_add, gpio_aw95016_add, gt9xx_touch, keyboard_adc, lcd_st7701_sbtc033001, leds_sgm31324_add, mp2731, sa_sound_hbc3000, sau, x1600_hiby_r3proii_sound_card` (its `boards/` directories were not searched) |
 
 ### Userland
 
@@ -123,8 +125,8 @@ For the parts of section 4 that we did not write, and that are under the GPL or 
 corresponding source, as far as we have it, **for at least three years after this image was published**
 (and as long as we offer the image). Ask by opening an issue on <https://github.com/JokerCatz/hiby-baseos>.
 For most components, the upstream release named in the table is that source; we hold no changes to
-them (checked only for the files in section 3, layers 3 to 6: everything else is as HiBy built it). The
-source for our own parts (layers 3 to 6) is in this repository, at the commit the release names, and
+them (checked only for the files in section 3, layers 3 to 8: everything else is as HiBy built it). The
+source for our own parts (layers 3 to 8) is in this repository, at the commit the release names, and
 nothing else is needed to rebuild them from the base file.
 
 We cannot give you what we do not have. See the next section.
@@ -134,7 +136,7 @@ We cannot give you what we do not have. See the next section.
 1. **The kernel's corresponding source.** We do not have the source of HiBy's exact kernel build. The
    public build kit is the nearest thing; we have not shown that it reproduces this binary. HiBy, or
    Ingenic's SDK, are the parties who hold it. Anyone who needs it should ask HiBy as well.
-2. **Twelve module binaries** have no public source that we found (section 4), and `cywdhd.ko`
+2. **Eleven module binaries** have no public source that we found (section 4), and `cywdhd.ko`
    (the Wi-Fi driver) is licensed `GPL and additional rights`, whose exact terms we have not read.
 3. **Patches HiBy or Buildroot applied** to glibc, BusyBox, BlueZ, bluez-alsa, wpa_supplicant and other
    packages are unknown to us. Version strings are the stock upstream's; whether the code is stock was

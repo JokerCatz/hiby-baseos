@@ -30,7 +30,7 @@ Answer by measurement, then record `**Answer:** <text> — measurements/NNNN-<to
 | Q-023 | PCM device 1 (`snd-soc-dummy-dai-1`, playback + capture) — S/PDIF? BT? USB-DAC loopback? | `trace` during S/PDIF and USB DAC use | P2 | **closed** — `DEVICES[1]` is `digital`, card 0 device 1, 44.1k–192k (measurements/0006) |
 | Q-024 | Is `axp_battery` simply dead code in this build? | grep the rootfs; check the driver's init | P3 | open |
 | Q-025 | Exactly which files does hiby-mods v1.5 change relative to stock Jan 2026? | offline rootfs diff, both images are archived | P1 | open |
-| Q-026 | Do the physical positions/silkscreen of the right-hand transport buttons match the kernel names (163 above 165)? | look at the device | P2 | **closed** — decided 2026-09-21: trust the kernel names, bind by code |
+| Q-026 | Do the physical positions/silkscreen of the right-hand transport buttons match the kernel names (163 above 165)? | look at the device | P2 | **closed** — decided 2026-09-21: trust the kernel names, bind by code. Rechecked by the maintainer 2026-12-06 after a brief swap (hiby-shell 93b46d0, reverted): the kernel names are right |
 | Q-027 | Which headset-remote gestures produce 168 `KEY_REWIND` / 208 `KEY_FASTFORWARD` on `event3`? | keylog with a remote plugged in | P3 | open |
 | Q-028 | Which other sys_server services are request-driven rather than automatic (Wi-Fi, BT pairing, USB modes)? | replace the player, then test each subsystem | P3 | open |
 | Q-029 | Can SGM31324 pattern slots 12–15 be filled at runtime for arbitrary LED colours? | `echo regs=... > /sys/module/leds_sgm31324_add/parameters/sgm31324` | P4 | open — low priority, 12 colours already exceed a one-meaning indicator |
